@@ -1,0 +1,348 @@
+diff --git a/zstd/blockdec.go b/zstd/blockdec.go
+index 89b20d6..dc7edd7 100644
+--- a/zstd/blockdec.go
++++ b/zstd/blockdec.go
+@@ -9,7 +9,6 @@ import (
+ 	"fmt"
+ 	"hash/crc32"
+ 	"io"
+-	"sync"
+ 
+ 	"github.com/klauspost/compress/huff0"
+ 	"github.com/klauspost/compress/zstd/internal/xxhash"
+@@ -53,16 +52,6 @@ const (
+ 	maxOffsetBits = 30
+ )
+ 
+-var (
+-	huffDecoderPool = sync.Pool{New: func() any {
+-		return &huff0.Scratch{}
+-	}}
+-
+-	fseDecoderPool = sync.Pool{New: func() any {
+-		return &fseDecoder{}
+-	}}
+-)
+-
+ type blockDec struct {
+ 	// Raw source data of the block.
+ 	data        []byte
+@@ -436,8 +425,9 @@ func (b *blockDec) decodeLiterals(in []byte, hist *history) (remain []byte, err
+ 		}
+ 		huff := hist.huffTree
+ 		if huff == nil || (hist.dict != nil && huff == hist.dict.litEnc) {
+-			huff = huffDecoderPool.Get().(*huff0.Scratch)
+-			if huff == nil {
++			if hist.spareHuff != nil {
++				huff, hist.spareHuff = hist.spareHuff, nil
++			} else {
+ 				huff = &huff0.Scratch{}
+ 			}
+ 		}
+@@ -576,7 +566,7 @@ func (b *blockDec) prepareSequences(in []byte, hist *history) (err error) {
+ 			switch mode {
+ 			case compModePredefined:
+ 				if seq.fse != nil && !seq.fse.preDefined {
+-					fseDecoderPool.Put(seq.fse)
++					hist.spareFSE = append(hist.spareFSE, seq.fse)
+ 				}
+ 				seq.fse = &fsePredef[i]
+ 			case compModeRLE:
+@@ -586,7 +576,7 @@ func (b *blockDec) prepareSequences(in []byte, hist *history) (err error) {
+ 				v := br.Uint8()
+ 				br.advance(1)
+ 				if seq.fse == nil || seq.fse.preDefined {
+-					seq.fse = fseDecoderPool.Get().(*fseDecoder)
++					seq.fse = hist.takeFSE()
+ 				}
+ 				symb, err := decSymbolValue(v, symbolTableX[i])
+ 				if err != nil {
+@@ -602,7 +592,7 @@ func (b *blockDec) prepareSequences(in []byte, hist *history) (err error) {
+ 					println("Reading table for", tableIndex(i))
+ 				}
+ 				if seq.fse == nil || seq.fse.preDefined {
+-					seq.fse = fseDecoderPool.Get().(*fseDecoder)
++					seq.fse = hist.takeFSE()
+ 				}
+ 				err := seq.fse.readNCount(&br, uint16(maxTableSymbol[i]))
+ 				if err != nil {
+diff --git a/zstd/decoder.go b/zstd/decoder.go
+index 90ef3bb..ccb0f2e 100644
+--- a/zstd/decoder.go
++++ b/zstd/decoder.go
+@@ -43,6 +43,12 @@ type Decoder struct {
+ 
+ 	frame *frameDec
+ 
++	// streamHist are the histories startStreamDecoder decodes literals (0)
++	// and sequences (1) with, made by its first stream. They outlive a
++	// stream, so the tables they keep for the next frame serve the next
++	// stream too.
++	streamHist *[2]history
++
+ 	// streamWg is the waitgroup for all streams
+ 	streamWg sync.WaitGroup
+ }
+@@ -692,13 +698,16 @@ func (d *Decoder) startSyncDecoder(r io.Reader) error {
+ func (d *Decoder) startStreamDecoder(ctx context.Context, r io.Reader, output chan decodeOutput) {
+ 	defer d.streamWg.Done()
+ 	br := readerWrapper{r: r}
++	if d.streamHist == nil {
++		d.streamHist = new([2]history)
++	}
+ 
+ 	var seqDecode = make(chan *blockDec, d.frame.o.concurrent)
+ 	var seqExecute = make(chan *blockDec, d.frame.o.concurrent)
+ 
+ 	// Async 1: Decode sequences...
+ 	go func() {
+-		var hist history
++		hist := &d.streamHist[1]
+ 		var hasErr bool
+ 
+ 		for block := range seqDecode {
+@@ -727,13 +736,13 @@ func (d *Decoder) startStreamDecoder(ctx context.Context, r io.Reader, output ch
+ 			}
+ 
+ 			hist.decoders.literals = block.async.literals
+-			block.err = block.prepareSequences(block.async.seqData, &hist)
++			block.err = block.prepareSequences(block.async.seqData, hist)
+ 			if debugDecoder && block.err != nil {
+ 				println("prepareSequences returned:", block.err)
+ 			}
+ 			hasErr = block.err != nil
+ 			if block.err == nil {
+-				block.err = block.decodeSequences(&hist)
++				block.err = block.decodeSequences(hist)
+ 				if debugDecoder && block.err != nil {
+ 					println("decodeSequences returned:", block.err)
+ 				}
+@@ -743,8 +752,10 @@ func (d *Decoder) startStreamDecoder(ctx context.Context, r io.Reader, output ch
+ 			}
+ 			seqExecute <- block
+ 		}
+-		close(seqExecute)
++		// hist is reset before seqExecute closes, so the reset is done before
++		// startStreamDecoder returns.
+ 		hist.reset()
++		close(seqExecute)
+ 	}()
+ 
+ 	var wg sync.WaitGroup
+@@ -853,7 +864,7 @@ func (d *Decoder) startStreamDecoder(ctx context.Context, r io.Reader, output ch
+ 		hist.reset()
+ 	}()
+ 
+-	var hist history
++	hist := &d.streamHist[0]
+ decodeStream:
+ 	for {
+ 		var hasErr bool
+@@ -871,7 +882,7 @@ decodeStream:
+ 				return
+ 			}
+ 
+-			remain, err := block.decodeLiterals(block.data, &hist)
++			remain, err := block.decodeLiterals(block.data, hist)
+ 			block.err = err
+ 			hasErr = block.err != nil
+ 			if err == nil {
+diff --git a/zstd/decoder_test.go b/zstd/decoder_test.go
+index d543705..8be122a 100644
+--- a/zstd/decoder_test.go
++++ b/zstd/decoder_test.go
+@@ -820,7 +820,8 @@ func TestDecoderRegression(t *testing.T) {
+ // TestDecoderHuffWeightsTableLog decodes two blocks with Huffman weights at
+ // FSE tableLog 15. The second table's only count, 1<<15, overflowed an int16
+ // and decoded with the first table's state, panicking in fse. That state is
+-// kept between blocks, and comes back from huffDecoderPool in the next frame.
++// kept between blocks, and comes back as the history's spare literal table
++// in the next frame.
+ func TestDecoderHuffWeightsTableLog(t *testing.T) {
+ 	oneFrame := slices.Concat(
+ 		[]byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38, 0x74, 0x06, 0x00, 0x42, 0xb8, 0x32, 0x0d, 0x1a, 0x00, 0x00, 0x00, 0x90, 0xaf, 0xfa, 0xff, 0x03, 0x00, 0x80, 0xff, 0x7f},
+diff --git a/zstd/frame_tables_isolation_test.go b/zstd/frame_tables_isolation_test.go
+new file mode 100644
+index 0000000..45236a7
+--- /dev/null
++++ b/zstd/frame_tables_isolation_test.go
+@@ -0,0 +1,92 @@
++// Copyright 2019+ Klaus Post. All rights reserved.
++// License information can be found in the LICENSE file.
++
++package zstd_test
++
++import (
++	"bytes"
++	"io"
++	"testing"
++
++	"github.com/klauspost/compress/huff0"
++	"github.com/klauspost/compress/zstd"
++)
++
++// frameOf is a frame (no content size, 1 KiB window, no checksum) holding one
++// last compressed block whose content is body.
++func frameOf(body []byte) []byte {
++	f := []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00}
++	bh := 1 | 2<<1 | len(body)<<3
++	f = append(f, byte(bh), byte(bh>>8), byte(bh>>16))
++	return append(f, body...)
++}
++
++// literalsOnly is a block body of one literals section of litType (2 compressed,
++// 3 treeless; single stream, 10-bit sizes) regenerating regen bytes from comp,
++// and no sequences.
++func literalsOnly(litType, regen int, comp []byte) []byte {
++	n := regen | len(comp)<<10
++	b := []byte{byte(litType | (n&0xf)<<4), byte(n >> 4), byte(n >> 12)}
++	b = append(b, comp...)
++	return append(b, 0)
++}
++
++// TestAFrameIsNeverDecodedWithTheTablesOfTheFrameBeforeIt: a frame whose first
++// block reuses a Huffman literal table (treeless) or sequence tables (repeat)
++// has no table to reuse, so the decode fails, even right after a frame that
++// built those tables, through DecodeAll and through a stream.
++func TestAFrameIsNeverDecodedWithTheTablesOfTheFrameBeforeIt(t *testing.T) {
++	lit := bytes.Repeat([]byte("aaaaaaabbbbccd"), 40)[:500]
++	var s huff0.Scratch
++	if _, _, err := huff0.Compress1X(lit, &s); err != nil {
++		t.Fatal(err)
++	}
++	withTable := frameOf(literalsOnly(2, len(lit), append(append([]byte{}, s.OutTable...), s.OutData...)))
++	treeless := frameOf(literalsOnly(3, len(lit), s.OutData))
++	// Four raw literals "abcd" and one sequence: literal length 4, offset code
++	// 0 (repeat offset 1), match length 3, with RLE tables, then the same with
++	// every table in repeat mode.
++	seqBlock := func(modes byte, rle ...byte) []byte {
++		b := append([]byte{4 << 3}, "abcd"...)
++		b = append(b, 1, modes)
++		b = append(b, rle...)
++		return append(b, 0x01)
++	}
++	withSeqTables := frameOf(seqBlock(0x54, 4, 0, 0))
++	repeatSeq := frameOf(seqBlock(0xfc))
++	cases := []struct {
++		name          string
++		first, second []byte
++		want          []byte
++	}{
++		{"Huffman literal table", withTable, treeless, lit},
++		{"sequence tables", withSeqTables, repeatSeq, []byte("abcdddd")},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			for _, conc := range []int{1, 4} {
++				dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(conc))
++				if err != nil {
++					t.Fatal(err)
++				}
++				got, err := dec.DecodeAll(c.first, nil)
++				if err != nil || !bytes.Equal(got, c.want) {
++					t.Fatalf("control: the first frame decodes (%v)", err)
++				}
++				if got, err := dec.DecodeAll(c.second, nil); err == nil {
++					t.Errorf("concurrency %d: DecodeAll of the second frame after the first returned %d bytes and no error", conc, len(got))
++				}
++				if got, err := dec.DecodeAll(append(append([]byte{}, c.first...), c.second...), nil); err == nil {
++					t.Errorf("concurrency %d: DecodeAll of both frames returned %d bytes and no error", conc, len(got))
++				}
++				if err := dec.Reset(bytes.NewReader(append(append([]byte{}, c.first...), c.second...))); err != nil {
++					t.Fatal(err)
++				}
++				if got, err := io.ReadAll(dec); err == nil {
++					t.Errorf("concurrency %d: a stream of both frames read %d bytes and no error", conc, len(got))
++				}
++				dec.Close()
++			}
++		})
++	}
++}
+diff --git a/zstd/history.go b/zstd/history.go
+index 0916485..80b4236 100644
+--- a/zstd/history.go
++++ b/zstd/history.go
+@@ -12,10 +12,16 @@ import (
+ type history struct {
+ 	// Literal decompression
+ 	huffTree *huff0.Scratch
++	// spareHuff is the literal table reset took off huffTree, used by the next
++	// frame's literals before a new one is made.
++	spareHuff *huff0.Scratch
+ 
+ 	// Sequence decompression
+ 	decoders      sequenceDecs
+ 	recentOffsets [3]int
++	// spareFSE holds the sequence tables reset and predefined modes took off
++	// decoders, used by the next tables read before a new one is made (takeFSE).
++	spareFSE []*fseDecoder
+ 
+ 	// History buffer...
+ 	b []byte
+@@ -37,7 +43,13 @@ func (h *history) reset() {
+ 	h.ignoreBuffer = 0
+ 	h.error = false
+ 	h.recentOffsets = [3]int{1, 4, 8}
+-	h.decoders.freeDecoders()
++	// The frame's sequence tables move to spareFSE and its literal table to
++	// spareHuff (freeHuffDecoder), where the next frame's tables are taken from.
++	for _, f := range [...]*fseDecoder{h.decoders.litLengths.fse, h.decoders.offsets.fse, h.decoders.matchLengths.fse} {
++		if f != nil && !f.preDefined {
++			h.spareFSE = append(h.spareFSE, f)
++		}
++	}
+ 	h.decoders = sequenceDecs{br: h.decoders.br}
+ 	h.freeHuffDecoder()
+ 	h.huffTree = nil
+@@ -45,10 +57,23 @@ func (h *history) reset() {
+ 	//printf("history created: %+v (l: %d, c: %d)", *h, len(h.b), cap(h.b))
+ }
+ 
++// takeFSE returns a spare sequence table, or a new one when the history holds
++// none.
++func (h *history) takeFSE() *fseDecoder {
++	if n := len(h.spareFSE); n > 0 {
++		f := h.spareFSE[n-1]
++		h.spareFSE = h.spareFSE[:n-1]
++		return f
++	}
++	return &fseDecoder{}
++}
++
++// freeHuffDecoder moves huffTree to spareHuff, unless it is the dictionary's
++// literal table.
+ func (h *history) freeHuffDecoder() {
+ 	if h.huffTree != nil {
+ 		if h.dict == nil || h.dict.litEnc != h.huffTree {
+-			huffDecoderPool.Put(h.huffTree)
++			h.spareHuff = h.huffTree
+ 			h.huffTree = nil
+ 		}
+ 	}
+diff --git a/zstd/seqdec.go b/zstd/seqdec.go
+index d1a7732..a7102db 100644
+--- a/zstd/seqdec.go
++++ b/zstd/seqdec.go
+@@ -122,21 +122,6 @@ func (s *sequenceDecs) consumeSyncLen(n int) {
+ 	s.maxSyncLen -= uint64(n)
+ }
+ 
+-func (s *sequenceDecs) freeDecoders() {
+-	if f := s.litLengths.fse; f != nil && !f.preDefined {
+-		fseDecoderPool.Put(f)
+-		s.litLengths.fse = nil
+-	}
+-	if f := s.offsets.fse; f != nil && !f.preDefined {
+-		fseDecoderPool.Put(f)
+-		s.offsets.fse = nil
+-	}
+-	if f := s.matchLengths.fse; f != nil && !f.preDefined {
+-		fseDecoderPool.Put(f)
+-		s.matchLengths.fse = nil
+-	}
+-}
+-
+ // execute will execute the decoded sequence with the provided history.
+ // The sequence must be evaluated before being sent.
+ func (s *sequenceDecs) execute(seqs []seqVals, hist []byte) error {
